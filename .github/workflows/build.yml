@@ -1,6 +1,9 @@
 name: build
+# A tag such as foldertags-0.1.0 also publishes a release with the programs.
 on:
   push:
+    branches: ['**']
+    tags: ['foldertags-*']
   pull_request:
   workflow_dispatch:
 
@@ -51,3 +54,35 @@ jobs:
           git apply ../folder.tags/gonic/2-keywords.patch
           CGO_ENABLED=0 go build ./cmd/gonic
           go test ./tags/... ./db/... ./scanner/... ./server/ctrlsubsonic/...
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/foldertags-')
+    needs: [foldertags, gonic]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+      - name: Pack and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#foldertags-}
+          grep -qx "version = \"$version\"" foldertags/Cargo.toml
+          rustup update stable && rustup default stable
+          (cd foldertags && python3 ../.github/third-party.py) > THIRD-PARTY.txt
+          mkdir out
+          for dir in built/*; do
+            name=foldertags-$version-$(basename "$dir" | cut -d- -f2- | tr A-Z a-z)
+            mkdir "$name"
+            cp "$dir"/* LICENSE THIRD-PARTY.txt "$name"
+            case $name in
+              *windows*) zip -qr "out/$name.zip" "$name" ;;
+              *) chmod +x "$name"/foldertags*; tar -czf "out/$name.tar.gz" "$name" ;;
+            esac
+          done
+          test "$(ls out | wc -l)" = 3
+          gh release create "$GITHUB_REF_NAME" out/* --verify-tag --title "foldertags $version" --notes-file .github/release-notes.md

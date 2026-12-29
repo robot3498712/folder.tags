@@ -8,6 +8,8 @@ Format of the file: [manual](../MANUAL.md), [specification](../spec/folder.tags-
 - `foldertags-gui.exe [folder]`: window. Drop an album folder on it, type, save (Ctrl+S).
 - `foldertags.exe <folder> ...`: shows the tags in the terminal, can't edit yet.
 
+**[Download](https://github.com/robot3498712/folder.tags/releases)** for Windows, Linux and macOS, or [build it](#build) yourself.
+
 ## Behaviour
 
 - Grey is the value in the files, a coloured field is missing or differs between tracks. Typed text overrides it, deleting the text goes back.
@@ -48,7 +50,7 @@ cargo build --release
 
 The programs are then in `target/release`, `foldertags-gui` and `foldertags`. Each is a single file that runs on its own. Close the window before building again.
 
-Used on Windows so far. Linux and macOS are meant to work, but are untested. The [build recipe for GitHub Actions](../.github/workflows/build.yml) builds all three.
+Used on Windows so far. On Linux and macOS it builds and passes its tests, but nobody has tried the window there yet. The [build recipe for GitHub Actions](../.github/workflows/build.yml) makes the downloads.
 
 `cargo test` works on made-up albums in the temp folder. `cargo test -- --include-ignored` also tests the player on the sound device, without a sound.
 

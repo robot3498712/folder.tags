@@ -15,6 +15,8 @@ It helps where files can't or shouldn't be changed: read-only libraries, seeded 
 
 ![The foldertags app](foldertags/screenshot.png)
 
+**[Download the app](https://github.com/robot3498712/folder.tags/releases)** for Windows, Linux or macOS. For the server see [gonic patches](gonic).
+
 ## What is here
 
 | | |
