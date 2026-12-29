@@ -25,6 +25,7 @@ It helps where files can't or shouldn't be changed: read-only libraries, seeded 
 | [Specification 1.0](spec/folder.tags-1.0.md) | the exact rules, for programs that read or write it. With a [JSON Schema](spec/folder.tags.schema.json) and [test cases](foldertags/tests/cases.json) |
 | [Examples](examples) | files to copy from |
 | [foldertags](foldertags) | app for Windows, Linux and macOS: shows an album's tags and what is missing, edits `folder.tags` |
+| [foo_folder_tags](foo_folder_tags) | component for foobar2000: shows the tags of `folder.tags` as if they were in the audio files |
 | [gonic patches](gonic) | make the music server [gonic](https://github.com/sentriz/gonic) use `folder.tags`, and find albums by keyword |
 
 ## Status
@@ -36,7 +37,7 @@ The format is new: version 1.0 of the specification, **subject to change**. Chan
 | [gonic](https://github.com/sentriz/gonic) | with the [patches](gonic). Not part of the official gonic |
 | [foldertags](foldertags) | reads and writes it. The window edits, the terminal program only shows tags |
 | [foosonic](https://github.com/robot3498712/foosonic) 0.4.3 or later | needs no support of its own: it shows what gonic makes of it, and `-s` finds albums by keyword |
-| foobar2000 | **TBD:** a component that supports `folder.tags`. Doesn't exist yet |
+| foobar2000 2.0 or later | with the component [foo_folder_tags](foo_folder_tags). Reads it, and opens the app for editing. New, no ready-made download yet |
 
 ## Credit
 

@@ -1,0 +1,8 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+	<ItemDefinitionGroup>
+		<ClCompile>
+			<DebugInformationFormat>None</DebugInformationFormat>
+			<ProcessorNumber>4</ProcessorNumber>
+		</ClCompile>
+	</ItemDefinitionGroup>
+</Project>

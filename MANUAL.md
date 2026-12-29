@@ -113,6 +113,10 @@ Upper or lower case doesn't matter.
 - `-s hammond` also finds albums by keyword (0.4.3 or later). They are listed in their own section between albums and songs.
 - Run `-ual` after a scan, so its genre and year filters know the new values. Keywords don't need that.
 
+## foobar2000
+
+With the component [foo_folder_tags](foo_folder_tags), foobar2000 shows the tags as if they were in the audio files. After adding or changing a `folder.tags` file, select the tracks and choose **folder.tags > Reload** in the right-click menu. For covered tracks, foobar2000 can't write tags into the audio files.
+
 ## If it doesn't work
 
 | Problem | Check |

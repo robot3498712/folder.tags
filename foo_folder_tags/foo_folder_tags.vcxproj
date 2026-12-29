@@ -1,0 +1,44 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+	<ItemGroup Label="ProjectConfigurations">
+		<ProjectConfiguration Include="Release|Win32"><Configuration>Release</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+		<ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+	</ItemGroup>
+	<PropertyGroup Label="Globals">
+		<ProjectGuid>{575C3A07-4C4E-4B6F-95C0-4BE54135CB61}</ProjectGuid>
+		<WindowsTargetPlatformVersion>10.0.22621.0</WindowsTargetPlatformVersion>
+	</PropertyGroup>
+	<Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+	<PropertyGroup Label="Configuration">
+		<ConfigurationType>DynamicLibrary</ConfigurationType>
+		<PlatformToolset>v143</PlatformToolset>
+		<CharacterSet>Unicode</CharacterSet>
+	</PropertyGroup>
+	<Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+	<Import Project="release.props" />
+	<ItemGroup>
+		<ClCompile Include="core.cpp" />
+		<ClInclude Include="core.h" />
+		<ClInclude Include="paths.h" />
+		<ClInclude Include="sidecars.h" />
+		<ClCompile Include="component.cpp" />
+	</ItemGroup>
+	<ItemGroup>
+		<SdkProject Include="sdk\pfc\pfc.vcxproj;sdk\foobar2000\SDK\foobar2000_SDK.vcxproj;sdk\foobar2000\foobar2000_component_client\foobar2000_component_client.vcxproj" />
+	</ItemGroup>
+	<Target Name="BuildSdk" BeforeTargets="PrepareForBuild">
+		<MSBuild Projects="%(SdkProject.Identity)" Properties="Configuration=Release-Static;Platform=$(Platform);PlatformToolset=v143;WindowsTargetPlatformVersion=$(WindowsTargetPlatformVersion);OutDir=$(OutDir);IntDir=$(OutDir)obj\%(SdkProject.Filename)\;ForceImportBeforeCppTargets=$(MSBuildProjectDirectory)\sdk-build.props" />
+	</Target>
+	<ItemDefinitionGroup>
+		<ClCompile>
+			<AdditionalIncludeDirectories>$(ProjectDir)sdk;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+		</ClCompile>
+		<Link>
+			<LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
+			<AdditionalDependencies>$(OutDir)pfc.lib;$(OutDir)foobar2000_SDK.lib;$(OutDir)foobar2000_component_client.lib;sdk\foobar2000\shared\shared-$(Platform).lib;%(AdditionalDependencies)</AdditionalDependencies>
+			<AdditionalOptions>/WHOLEARCHIVE:&quot;$(OutDir)foobar2000_component_client.lib&quot; %(AdditionalOptions)</AdditionalOptions>
+		</Link>
+	</ItemDefinitionGroup>
+	<Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
+
