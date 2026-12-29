@@ -5,9 +5,9 @@ on:
     branches: ['**']
     tags: ['foldertags-*']
     # Not checked for tags: a release always builds everything.
-    paths: ['foldertags/**', 'gonic/**', '.github/**']
+    paths: ['foldertags/**', 'gonic/**']
   pull_request:
-    paths: ['foldertags/**', 'gonic/**', '.github/**']
+    paths: ['foldertags/**', 'gonic/**']
   workflow_dispatch:
 
 permissions:
