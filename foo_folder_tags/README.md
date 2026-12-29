@@ -4,7 +4,7 @@ Component for foobar2000 2.0 or later, 32-bit and 64-bit. foobar2000 shows the t
 
 ## Install
 
-There is no ready-made download yet, see [Build](#build). Open `foo_folder_tags.fb2k-component` with foobar2000 and restart it. It is active right away. The switch is under **Preferences > Tools > Track Info Filters**.
+[Download `foo_folder_tags.fb2k-component`](https://github.com/robot3498712/folder.tags/releases/tag/foo_folder_tags-0.1.0), open it with foobar2000 and restart it. It is active right away. The switch is under **Preferences > Tools > Track Info Filters**.
 
 Tracks that foobar2000 already knows keep their old tags until they are read again: select them and choose **folder.tags > Reload** in the right-click menu.
 

@@ -37,7 +37,7 @@ The format is new: version 1.0 of the specification, **subject to change**. Chan
 | [gonic](https://github.com/sentriz/gonic) | with the [patches](gonic). Not part of the official gonic |
 | [foldertags](foldertags) | reads and writes it. The window edits, the terminal program only shows tags |
 | [foosonic](https://github.com/robot3498712/foosonic) 0.4.3 or later | needs no support of its own: it shows what gonic makes of it, and `-s` finds albums by keyword |
-| foobar2000 2.0 or later | with the component [foo_folder_tags](foo_folder_tags). Reads it, and opens the app for editing. New, no ready-made download yet |
+| foobar2000 2.0 or later | with the component [foo_folder_tags](foo_folder_tags). Reads it, and opens the app for editing. New: [test version to download](https://github.com/robot3498712/folder.tags/releases/tag/foo_folder_tags-0.1.0) |
 
 ## Credit
 
