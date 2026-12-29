@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "folder.tags 1.0",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {
+      "@": {
+        "description": "Path of the track, relative to this folder, with /",
+        "type": "string",
+        "pattern": "^\\s*[^/\\s]"
+      }
+    },
+    "additionalProperties": {
+      "description": "One value, or a list of values. Empty: ignore the value in the audio file",
+      "oneOf": [
+        { "type": "string" },
+        { "type": "array", "items": { "type": "string" } }
+      ]
+    }
+  }
+}

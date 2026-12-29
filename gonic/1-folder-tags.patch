@@ -1,0 +1,1108 @@
+diff --git a/README.md b/README.md
+index 8ca1be3..350ba04 100644
+--- a/README.md
++++ b/README.md
+@@ -183,3 +183,22 @@ $ touch "/path/to/music/Alan Vega/(1980) Alan Vega [MP3]/.gonicignore"
+ ```
+ 
+ for excluding by name across the whole library, see the `-exclude-pattern` option.
++
++## overriding tags
++
++to correct or add tags without changing the audio files, create a file named `folder.tags` in a folder. it applies to the folder and everything beneath it, so one file can cover all discs of an album.
++
++```json
++[
++  { "GENRE": ["Jazz", "Funk"], "YEAR": "1971" },
++  { "@": "CD2/03 - Encore.flac", "GENRE": "Live" }
++]
++```
++
++- an entry without `@` applies to the whole folder, one with `@` to a single track. the path is relative to the folder
++- values are a string or a list of strings. an empty list `[]` clears the tag, tags which aren't mentioned keep their embedded value
++- entries for a track win over entries for a folder, and nearer folders win over those further up
++- albums take their genres, year, etc. from the entries for folders only
++- changes are picked up by the next scan, and deleting the file brings the embedded tags back
++
++files in the root of a music path are ignored. the syntax is based on [m-TAGS](https://github.com/sentriz/gonic/issues/324).
+diff --git a/db/db.go b/db/db.go
+index 8c6811d..e4b58af 100644
+--- a/db/db.go
++++ b/db/db.go
+@@ -419,6 +419,7 @@ type Album struct {
+ 	TagCompilation       bool           `sql:"default: null"`
+ 	TagReleaseType       string         `sql:"default: null"`
+ 	TagVersion           string         `sql:"default: null"`
++	FolderTagsHash       string         `sql:"default: null"` // identifies the folder.tags files last applied, empty if none
+ 	Labels               []*AlbumLabel  `gorm:"foreignkey:album_id"`
+ 	Tracks               []*Track
+ 	AlbumStar            *AlbumStar
+diff --git a/db/migrations.go b/db/migrations.go
+index 572082b..cb9dbe9 100644
+--- a/db/migrations.go
++++ b/db/migrations.go
+@@ -109,6 +109,7 @@ func (db *DB) Migrate(ctx MigrationContext) error {
+ 		construct(ctx, "202610081200", migrateClearNegativeAudioProperties),
+ 		construct(ctx, "202610221200", migrateAddAudioProperties),
+ 		construct(ctx, "202612051200", migrateClearInvalidMusicBrainzIDs),
++		construct(ctx, "202612291200", migrateAlbumFolderTagsHash),
+ 	}
+ 
+ 	return gormigrate.
+@@ -1162,3 +1163,7 @@ func migrateClearInvalidMusicBrainzIDs(tx *gorm.DB, _ MigrationContext) error {
+ 	}
+ 	return nil
+ }
++
++func migrateAlbumFolderTagsHash(tx *gorm.DB, _ MigrationContext) error {
++	return tx.AutoMigrate(Album{}).Error
++}
+diff --git a/scanner/foldertags.go b/scanner/foldertags.go
+new file mode 100644
+index 0000000..13d27f1
+--- /dev/null
++++ b/scanner/foldertags.go
+@@ -0,0 +1,128 @@
++package scanner
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	"io/fs"
++	"log"
++	"os"
++	"path/filepath"
++	"slices"
++
++	"go.senan.xyz/gonic/fileutil"
++	"go.senan.xyz/gonic/tags"
++	"go.senan.xyz/gonic/tags/foldertags"
++)
++
++// folderTagsIncomplete is stored in place of a hash if not all tracks could be read. it never matches one, so that we try again next time
++const folderTagsIncomplete = "incomplete"
++
++type folderTags struct {
++	*foldertags.File
++	absDir string
++	relDir string
++	hash   [sha256.Size]byte
++}
++
++// tagOverrides are the folder.tags files which apply to a folder, outermost first.
++type tagOverrides struct {
++	files []*folderTags
++	hash  string
++}
++
++// apply returns the tags to use for the track, and for the album should it be the album's first track. overrides for a single track are an
++// exception to the rest of the album, so they don't apply to the latter.
++func (o tagOverrides) apply(trags tags.Tags, absPath string) (track, album tags.Tags) {
++	for _, f := range o.files {
++		trags = foldertags.Apply(trags, f.Folder)
++	}
++	album = trags
++	for _, f := range o.files {
++		relPath, err := filepath.Rel(f.absDir, absPath)
++		if err != nil {
++			continue
++		}
++		if overrides, ok := f.Tracks[filepath.ToSlash(relPath)]; ok {
++			trags = foldertags.Apply(trags, overrides)
++		}
++	}
++	return trags, album
++}
++
++// readFolderTags finds the folder.tags files which apply to a folder. they're looked for in the folder itself, and all of its parents up to but
++// not including the music dir.
++func (s *Scanner) readFolderTags(st *State, musicDir, relPath string) tagOverrides {
++	var overrides tagOverrides
++	for relDir := relPath; relDir != "."; relDir = filepath.Dir(relDir) {
++		dir := filepath.Join(musicDir, relDir)
++		f, ok := st.folderTags[dir]
++		if !ok {
++			var err error
++			f, err = s.readFolderTagsFile(dir)
++			if err != nil {
++				// carry on as if it wasn't there
++				st.errs = append(st.errs, fmt.Errorf("read %q: %w", filepath.Join(dir, foldertags.Filename), err))
++			}
++			if f != nil {
++				f.relDir = relDir
++			}
++			st.setFolderTags(dir, f)
++		}
++		if f != nil {
++			overrides.files = append(overrides.files, f)
++		}
++	}
++	if len(overrides.files) == 0 {
++		return overrides
++	}
++	slices.Reverse(overrides.files)
++
++	hash := sha256.New()
++	for _, f := range overrides.files {
++		fmt.Fprintf(hash, "%q %x\n", f.relDir, f.hash)
++	}
++	overrides.hash = hex.EncodeToString(hash.Sum(nil))
++	return overrides
++}
++
++func (s *Scanner) readFolderTagsFile(dir string) (*folderTags, error) {
++	absPath := filepath.Join(dir, foldertags.Filename)
++	if s.excludePattern != nil && s.excludePattern.MatchString(absPath) {
++		return nil, nil
++	}
++
++	file, err := os.Open(absPath)
++	if errors.Is(err, fs.ErrNotExist) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	defer file.Close()
++
++	data, err := io.ReadAll(fileutil.StripBOM(file))
++	if err != nil {
++		return nil, err
++	}
++	parsed, err := foldertags.Parse(data)
++	if err != nil {
++		return nil, err
++	}
++
++	for trackPath := range parsed.Tracks {
++		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(trackPath))); err != nil {
++			log.Printf("no track for %q in %q", trackPath, absPath)
++		}
++	}
++	return &folderTags{File: parsed, absDir: dir, hash: sha256.Sum256(data)}, nil
++}
++
++func (s *State) setFolderTags(dir string, f *folderTags) {
++	if s.folderTags == nil {
++		s.folderTags = map[string]*folderTags{}
++	}
++	s.folderTags[dir] = f
++}
+diff --git a/scanner/foldertags_test.go b/scanner/foldertags_test.go
+new file mode 100644
+index 0000000..39226a1
+--- /dev/null
++++ b/scanner/foldertags_test.go
+@@ -0,0 +1,370 @@
++//nolint:goconst
++package scanner_test
++
++import (
++	"os"
++	"path/filepath"
++	"runtime"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"go.senan.xyz/gonic/db"
++	"go.senan.xyz/gonic/mockfs"
++	"go.senan.xyz/gonic/scanner"
++	"go.senan.xyz/gonic/tags"
++	"go.senan.xyz/wrtag/tags/normtag"
++)
++
++func writeFolderTags(t *testing.T, m *mockfs.MockFS, dir, data string) string {
++	t.Helper()
++	path := filepath.Join(m.TmpDir(), dir, "folder.tags")
++	require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
++	return path
++}
++
++func embeddedTags(info *mockfs.TagInfo) {
++	normtag.Set(info.Tags, normtag.Title, "Song")
++	normtag.Set(info.Tags, normtag.Album, "Record")
++	normtag.Set(info.Tags, normtag.Artist, "Singer")
++	normtag.Set(info.Tags, normtag.AlbumArtist, "Band")
++	normtag.Set(info.Tags, normtag.Genre, "Pop")
++}
++
++func folderTrack(t *testing.T, m *mockfs.MockFS, name string) db.Track {
++	t.Helper()
++	var track db.Track
++	require.NoError(t, m.DB().Preload("Genres").Preload("Album.Genres").
++		Where("filename=?", name).First(&track).Error)
++	require.NotNil(t, track.Album)
++	return track
++}
++
++func checkGenres(t *testing.T, track db.Track, want ...string) {
++	t.Helper()
++	var names []string
++	for _, g := range track.Genres {
++		names = append(names, g.Name)
++	}
++	assert.ElementsMatch(t, want, names, track.Filename)
++}
++
++func TestFolderTagsGenres(t *testing.T) {
++	t.Parallel()
++	for _, tc := range []struct {
++		name, embedded, value string
++		want                  []string
++	}{
++		{"missing", "", `"Jazz"`, []string{"Jazz"}},
++		{"replace", normtag.Genre, `"Jazz"`, []string{"Jazz"}},
++		{"multiple", normtag.Genre, `["Jazz","Soul"]`, []string{"Jazz", "Soul"}},
++		{"embedded GENRES", normtag.Genres, `["Jazz","Soul"]`, []string{"Jazz", "Soul"}},
++		{"clear", normtag.Genres, `[]`, nil},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Parallel()
++			m := mockfs.New(t)
++			m.SetTrack("album/song.flac", func(info *mockfs.TagInfo) {
++				if tc.embedded != "" {
++					normtag.Set(info.Tags, tc.embedded, "Rock")
++				}
++			})
++			writeFolderTags(t, m, "album", `[{"GENRE":`+tc.value+`}]`)
++			// MockFS defaults to delimiter mode, which ignores GENRES.
++			settings := map[*tags.Spec]tags.MultiValueSetting{tags.Genre: {Mode: tags.Multi}}
++			s := scanner.New([]string{m.TmpDir()}, m.DB(), settings, m.TagReader(), "", true, nil)
++			_, err := s.ScanAndClean(scanner.ScanOptions{})
++			require.NoError(t, err)
++			track := folderTrack(t, m, "song.flac")
++			checkGenres(t, track, tc.want...)
++			assert.ElementsMatch(t, tc.want, genreStrings(*track.Album))
++		})
++	}
++}
++
++func TestFolderTagsMultiDisc(t *testing.T) {
++	t.Parallel()
++	m := mockfs.New(t)
++	for _, path := range []string{"box/CD1/a.flac", "box/CD2/b.flac", "box/CD2/c.flac", "other/d.flac"} {
++		m.SetTrack(path, embeddedTags)
++	}
++	writeFolderTags(t, m, "", `[{"TITLE":"Root"}]`)
++	writeFolderTags(t, m, "box", `[
++		{"GENRE":"Jazz","DATE":"1990"},
++		{"@":"CD2/b.flac","GENRE":"Live","TITLE":"Encore"},
++		{"@":"CD2/c.flac","ARTIST":"Guest"}
++	]`)
++	writeFolderTags(t, m, "box/CD2", `[{"GENRE":"Soul"}]`)
++	m.ScanAndClean()
++
++	a := folderTrack(t, m, "a.flac")
++	checkGenres(t, a, "Jazz")
++	assert.Equal(t, 1990, a.TagYear)
++	b := folderTrack(t, m, "b.flac")
++	checkGenres(t, b, "Live")
++	assert.Equal(t, "Encore", b.TagTitle)
++	assert.Equal(t, 1990, b.TagYear)
++	assert.Equal(t, []string{"Soul"}, genreStrings(*b.Album))
++	c := folderTrack(t, m, "c.flac")
++	checkGenres(t, c, "Soul")
++	assert.Equal(t, "Guest", c.TagTrackArtist)
++	assert.Equal(t, "Song", c.TagTitle)
++	assert.Equal(t, 1990, c.TagYear)
++	d := folderTrack(t, m, "d.flac")
++	checkGenres(t, d, "Pop")
++	assert.Equal(t, "Song", d.TagTitle)
++	assert.Equal(t, 2021, d.TagYear)
++	assert.Empty(t, d.Album.FolderTagsHash)
++}
++
++func TestFolderTagsFirstTrack(t *testing.T) {
++	t.Parallel()
++	m := mockfs.New(t)
++	m.SetTrack("album/01.flac", embeddedTags)
++	m.SetTrack("album/02.flac", embeddedTags)
++	writeFolderTags(t, m, "album", `[
++		{"GENRE":"Jazz","DATE":"1990","ALBUM":"Live","ALBUMARTIST":"Quartet","DISCSUBTITLE":"Set one"},
++		{"@":"01.flac","GENRE":"Soul","DATE":"1985","ALBUM":"Single","ALBUMARTIST":"Solo","ARTIST":"Guest","DISCSUBTITLE":"Intro"}
++	]`)
++	m.ScanAndClean()
++
++	first := folderTrack(t, m, "01.flac")
++	checkGenres(t, first, "Soul")
++	assert.Equal(t, 1985, first.TagYear)
++	assert.Equal(t, "Guest", first.TagTrackArtist)
++	assert.Equal(t, []string{"Jazz"}, genreStrings(*first.Album))
++	assert.Equal(t, 1990, first.Album.TagYear)
++	assert.Equal(t, "Live", first.Album.TagTitle)
++	assert.Equal(t, "Quartet", first.Album.TagAlbumArtist)
++	second := folderTrack(t, m, "02.flac")
++	checkGenres(t, second, "Jazz")
++	assert.Equal(t, "Singer", second.TagTrackArtist)
++	var disc db.AlbumDiscTitle
++	require.NoError(t, m.DB().Where("album_id=? AND disc_number=?", first.AlbumID, 1).First(&disc).Error)
++	assert.Equal(t, "Set one", disc.Title)
++}
++
++func TestFolderTagsIncremental(t *testing.T) {
++	t.Parallel()
++	for _, dir := range []string{"band/album", "band"} {
++		t.Run(dir, func(t *testing.T) {
++			t.Parallel()
++			m := mockfs.New(t)
++			m.SetTrack("band/album/song.flac", embeddedTags)
++			audio := filepath.Join(m.TmpDir(), "band/album/song.flac")
++			data := []byte("audio content")
++			require.NoError(t, os.WriteFile(audio, data, 0o600))
++			before, err := os.Stat(audio)
++			require.NoError(t, err)
++
++			scan := func(genre string, updates int) string {
++				t.Helper()
++				assert.Equal(t, updates, m.ScanAndClean().SeenTracksNew())
++				track := folderTrack(t, m, "song.flac")
++				checkGenres(t, track, genre)
++				assert.Equal(t, []string{genre}, genreStrings(*track.Album))
++				after, err := os.Stat(audio)
++				require.NoError(t, err)
++				assert.Equal(t, before.ModTime(), after.ModTime())
++				got, err := os.ReadFile(audio)
++				require.NoError(t, err)
++				assert.Equal(t, data, got)
++				return track.Album.FolderTagsHash
++			}
++			assert.Empty(t, scan("Pop", 1))
++			assert.Empty(t, scan("Pop", 0))
++			path := writeFolderTags(t, m, dir, `[{"GENRE":"Jazz"}]`)
++			hash := scan("Jazz", 1)
++			assert.NotEmpty(t, hash)
++			assert.Equal(t, hash, scan("Jazz", 0))
++			writeFolderTags(t, m, dir, `[{"GENRE":"Soul"}]`)
++			old := time.Unix(946684800, 0)
++			require.NoError(t, os.Chtimes(path, old, old))
++			edited := scan("Soul", 1)
++			assert.NotEmpty(t, edited)
++			assert.NotEqual(t, hash, edited)
++			assert.Equal(t, edited, scan("Soul", 0))
++			require.NoError(t, os.Remove(path))
++			assert.Empty(t, scan("Pop", 1))
++			assert.Empty(t, scan("Pop", 0))
++		})
++	}
++}
++
++func TestFolderTagsMalformed(t *testing.T) {
++	t.Parallel()
++	for name, data := range map[string]string{
++		"truncated": `[{"TITLE":"Bad"},`,
++		"null file": `null`,
++		"null set":  `[{"TITLE":"Bad"},null]`,
++	} {
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			m := mockfs.New(t)
++			m.SetTrack("album/song.flac", embeddedTags)
++			writeFolderTags(t, m, "album", data)
++			_, err := m.ScanAndCleanErr()
++			assert.ErrorContains(t, err, "folder.tags")
++			track := folderTrack(t, m, "song.flac")
++			assert.Equal(t, "Song", track.TagTitle)
++			assert.Empty(t, track.Album.FolderTagsHash)
++			writeFolderTags(t, m, "album", `[{"TITLE":"Fixed"}]`)
++			m.ScanAndClean()
++			assert.Equal(t, "Fixed", folderTrack(t, m, "song.flac").TagTitle)
++		})
++	}
++}
++
++func TestFolderTagsUTF8(t *testing.T) {
++	t.Parallel()
++	m := mockfs.New(t)
++	m.SetTrack("album/Été.flac", embeddedTags)
++	writeFolderTags(t, m, "album", "\ufeff"+`[{"@":"Été.flac","TITLE":"夜の歌","ARTIST":"Björk"}]`)
++	m.ScanAndClean()
++	track := folderTrack(t, m, "Été.flac")
++	assert.Equal(t, "夜の歌", track.TagTitle)
++	assert.Equal(t, "Björk", track.TagTrackArtist)
++}
++
++func TestFolderTagsMusicBrainz(t *testing.T) {
++	t.Parallel()
++	m := mockfs.New(t)
++	const singerID = "9c9f1380-2516-4fc9-a3e6-f9f61941d090"
++	const bandID = "4ac4e138-5dbb-498b-a1bf-1b1c54a0bc03"
++	m.SetTrack("album/song.flac", func(info *mockfs.TagInfo) {
++		embeddedTags(info)
++		normtag.Set(info.Tags, normtag.MusicBrainzArtistID, singerID)
++		normtag.Set(info.Tags, normtag.MusicBrainzAlbumArtistID, bandID)
++	})
++	check := func(singer, artistID, band, albumArtistID string) {
++		t.Helper()
++		m.ScanAndClean()
++		var track db.Track
++		require.NoError(t, m.DB().Preload("Credits.Artist").Preload("Album.Credits.Artist").First(&track).Error)
++		require.Len(t, track.Credits, 1)
++		require.Len(t, track.Album.Credits, 1)
++		artist, albumArtist := track.Credits[0].Artist, track.Album.Credits[0].Artist
++		require.NotNil(t, artist)
++		require.NotNil(t, albumArtist)
++		assert.Equal(t, singer, artist.Name)
++		assert.Equal(t, artistID, artist.MusicBrainzID)
++		assert.Equal(t, band, albumArtist.Name)
++		assert.Equal(t, albumArtistID, albumArtist.MusicBrainzID)
++	}
++	check("Singer", singerID, "Band", bandID)
++	path := writeFolderTags(t, m, "album", `[{"ARTIST":"Guest","ALBUMARTIST":"Quartet"}]`)
++	check("Guest", "", "Quartet", "")
++	require.NoError(t, os.Remove(path))
++	check("Singer", singerID, "Band", bandID)
++}
++
++func TestFolderTagsPreserveUserData(t *testing.T) {
++	t.Parallel()
++	m := mockfs.New(t)
++	m.SetTrack("album/song.flac", embeddedTags)
++	m.ScanAndClean()
++	before := folderTrack(t, m, "song.flac")
++	user := db.User{Name: "listener", Password: "test"}
++	require.NoError(t, m.DB().Create(&user).Error)
++	when := time.Unix(1600000000, 0).UTC()
++	star := db.TrackStar{TrackID: before.ID, UserID: user.ID, StarDate: when}
++	albumStar := db.AlbumStar{AlbumID: before.AlbumID, UserID: user.ID, StarDate: when}
++	rating := db.TrackRating{TrackID: before.ID, UserID: user.ID, Rating: 4}
++	albumRating := db.AlbumRating{AlbumID: before.AlbumID, UserID: user.ID, Rating: 5}
++	play := db.TrackPlay{TrackID: before.ID, UserID: user.ID, Count: 7, Length: 700, Time: when}
++	for _, row := range []any{&star, &albumStar, &rating, &albumRating, &play} {
++		require.NoError(t, m.DB().Create(row).Error)
++	}
++
++	writeFolderTags(t, m, "album", `[{"TITLE":"New song","ALBUM":"New record","ARTIST":"Guest","ALBUMARTIST":"Quartet"}]`)
++	m.ScanAndClean()
++	var after db.Track
++	require.NoError(t, m.DB().Preload("TrackStar").Preload("TrackRating").Preload("Play").
++		Preload("Album.AlbumStar").Preload("Album.AlbumRating").First(&after).Error)
++	require.NotNil(t, after.Album)
++	assert.Equal(t, "New song", after.TagTitle)
++	assert.Equal(t, "New record", after.Album.TagTitle)
++	assert.Equal(t, "Guest", after.TagTrackArtist)
++	assert.Equal(t, "Quartet", after.Album.TagAlbumArtist)
++	assert.Equal(t, before.ID, after.ID)
++	assert.Equal(t, before.AlbumID, after.AlbumID)
++	assert.Equal(t, &star, after.TrackStar)
++	assert.Equal(t, &albumStar, after.Album.AlbumStar)
++	assert.Equal(t, &rating, after.TrackRating)
++	assert.Equal(t, &albumRating, after.Album.AlbumRating)
++	assert.Equal(t, &play, after.Play)
++}
++
++func TestFolderTagsUnreadable(t *testing.T) {
++	t.Parallel()
++	for _, name := range []string{"retry", "delete before retry"} {
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			m := mockfs.New(t)
++			var broken *mockfs.TagInfo
++			m.SetTrack("album/a.flac", func(info *mockfs.TagInfo) {
++				embeddedTags(info)
++				broken = info // change readability without touching the audio mtime
++			})
++			m.SetTrack("album/b.flac", embeddedTags)
++			m.ScanAndClean()
++			broken.Error = scanner.ErrReadingTags
++			path := writeFolderTags(t, m, "album", `[{"GENRE":"Jazz"}]`)
++			_, err := m.ScanAndCleanErr()
++			require.ErrorIs(t, err, scanner.ErrReadingTags)
++			checkGenres(t, folderTrack(t, m, "a.flac"), "Pop")
++			checkGenres(t, folderTrack(t, m, "b.flac"), "Jazz")
++
++			want := "Jazz"
++			if name == "delete before retry" {
++				require.NoError(t, os.Remove(path))
++				want = "Pop"
++			}
++			broken.Error = nil
++			m.ScanAndClean()
++			for _, file := range []string{"a.flac", "b.flac"} {
++				track := folderTrack(t, m, file)
++				checkGenres(t, track, want)
++				assert.Equal(t, []string{want}, genreStrings(*track.Album))
++			}
++			assert.Zero(t, m.ScanAndClean().SeenTracksNew())
++		})
++	}
++}
++
++func TestFolderTagsSymlink(t *testing.T) {
++	t.Parallel()
++	m := mockfs.NewWithDirs(t, []string{"music"})
++	m.SetTrack("source/song.flac", embeddedTags)
++	source := filepath.Join(m.TmpDir(), "source")
++	if runtime.GOOS == "windows" {
++		if err := os.Symlink(source, filepath.Join(t.TempDir(), "probe")); err != nil {
++			t.Skipf("cannot create directory symlink: %v", err)
++		}
++	}
++	m.Symlink(source, filepath.Join(m.TmpDir(), "music", "album"))
++	writeFolderTags(t, m, "source", `[{"GENRE":"Jazz"}]`)
++	m.ScanAndClean()
++	track := folderTrack(t, m, "song.flac")
++	assert.Equal(t, "album", track.Album.RightPath)
++	checkGenres(t, track, "Jazz")
++}
++
++func TestFolderTagsMultipleMusicDirs(t *testing.T) {
++	t.Parallel()
++	m := mockfs.NewWithDirs(t, []string{"one", "two"})
++	for _, dir := range []string{"one", "two"} {
++		m.SetTrack(dir+"/album/song.flac", embeddedTags)
++	}
++	writeFolderTags(t, m, "one/album", `[{"GENRE":"Jazz"}]`)
++	writeFolderTags(t, m, "two/album", `[{"GENRE":"Soul"}]`)
++	m.ScanAndClean()
++	for dir, genre := range map[string]string{"one": "Jazz", "two": "Soul"} {
++		var album db.Album
++		require.NoError(t, m.DB().Preload("Tracks.Genres").Where("root_dir=? AND right_path=?", filepath.Join(m.TmpDir(), dir), "album").First(&album).Error)
++		require.Len(t, album.Tracks, 1)
++		checkGenres(t, *album.Tracks[0], genre)
++	}
++}
+diff --git a/scanner/scanner.go b/scanner/scanner.go
+index ef6f730..4ac533c 100644
+--- a/scanner/scanner.go
++++ b/scanner/scanner.go
+@@ -25,6 +25,7 @@ import (
+ 	"go.senan.xyz/gonic/db"
+ 	"go.senan.xyz/gonic/fileutil"
+ 	"go.senan.xyz/gonic/tags"
++	"go.senan.xyz/gonic/tags/foldertags"
+ 	"go.senan.xyz/wrtag/coverparse"
+ 	"go.senan.xyz/wrtag/tags/normtag"
+ )
+@@ -186,6 +187,9 @@ func (s *Scanner) ExecuteWatch(ctx context.Context) error {
+ 					log.Printf("error walking: %v", err)
+ 					continue
+ 				}
++				if err := errors.Join(st.errs...); err != nil {
++					log.Printf("error scanning: %v", err)
++				}
+ 			}
+ 			s.StopScanning()
+ 			clear(batchSeen)
+@@ -321,6 +325,7 @@ func (s *Scanner) scanDir(st *State, absPath string) error {
+ 
+ 	var trackPaths []string
+ 	var cover string
++	var hasFolderTags bool
+ 	for _, item := range items {
+ 		absPath := filepath.Join(absPath, item.Name())
+ 		if s.excludePattern != nil && s.excludePattern.MatchString(absPath) {
+@@ -336,6 +341,10 @@ func (s *Scanner) scanDir(st *State, absPath string) error {
+ 			continue
+ 		}
+ 
++		if item.Name() == foldertags.Filename {
++			hasFolderTags = true
++			continue
++		}
+ 		if coverparse.IsCover(item.Name()) {
+ 			cover = coverparse.BestBetween(cover, item.Name())
+ 			continue
+@@ -362,10 +371,17 @@ func (s *Scanner) scanDir(st *State, absPath string) error {
+ 
+ 	st.seenAlbums[album.ID] = struct{}{}
+ 
++	if !hasFolderTags {
++		st.setFolderTags(absPath, nil) // we've just listed the folder, no need to try and open it
++	}
++
+ 	if len(trackPaths) == 0 {
+ 		return nil
+ 	}
+ 
++	overrides := s.readFolderTags(st, musicDir, relPath)
++	overridesChanged := overrides.hash != album.FolderTagsHash
++
+ 	var tracks []*db.Track
+ 	if err := s.db.Where("album_id=? AND filename IN (?)", album.ID, trackPaths).Find(&tracks).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+ 		return fmt.Errorf("query track: %w", err)
+@@ -399,7 +415,7 @@ func (s *Scanner) scanDir(st *State, absPath string) error {
+ 		// might be nil if new track
+ 		track := trackMap[basename]
+ 
+-		if st.isFull || track == nil || timeSpec.ModTime().After(track.UpdatedAt) {
++		if st.isFull || track == nil || overridesChanged || timeSpec.ModTime().After(track.UpdatedAt) {
+ 			trackUpdates = append(trackUpdates, trackUpdate{
+ 				i:        i,
+ 				basename: basename,
+@@ -417,21 +433,25 @@ func (s *Scanner) scanDir(st *State, absPath string) error {
+ 	// read tags outside the transaction to avoid holding db locks during disk i/o
+ 	type trackTagData struct {
+ 		trackUpdate
+-		first   bool
+-		trprops tags.Properties
+-		trags   tags.Tags
++		first      bool
++		trprops    tags.Properties
++		trags      tags.Tags
++		albumTrags tags.Tags
+ 	}
+ 	tagData := make([]trackTagData, 0, len(trackUpdates))
+ 	var numUnreadable int
++	var incomplete bool // whether a known track kept its old tags
+ 	for _, t := range trackUpdates {
+ 		trprops, trags, err := s.tagReader.Read(t.absPath)
+ 		if err != nil {
+ 			// skip broken track, but continue with the rest of the directory
+ 			st.errs = append(st.errs, fmt.Errorf("read %q: %w: %w", t.absPath, err, ErrReadingTags))
+ 			numUnreadable++
++			incomplete = incomplete || t.track != nil
+ 			continue
+ 		}
+-		tagData = append(tagData, trackTagData{trackUpdate: t, first: t.i == numUnreadable, trprops: trprops, trags: trags})
++		trags, albumTrags := overrides.apply(trags, t.absPath)
++		tagData = append(tagData, trackTagData{trackUpdate: t, first: t.i == numUnreadable, trprops: trprops, trags: trags, albumTrags: albumTrags})
+ 	}
+ 
+ 	if len(tagData) == 0 {
+@@ -441,12 +461,12 @@ func (s *Scanner) scanDir(st *State, absPath string) error {
+ 	return s.db.Transaction(func(tx *db.DB) error {
+ 		var discTitles = map[int]string{}
+ 		for _, t := range tagData {
+-			if err := s.populateTrackAndArtists(tx, st, t.first, &album, t.track, t.timeSpec, t.trprops, t.trags, t.basename, t.absPath); err != nil {
++			if err := s.populateTrackAndArtists(tx, st, t.first, &album, t.track, t.timeSpec, t.trprops, t.trags, t.albumTrags, t.basename, t.absPath); err != nil {
+ 				return fmt.Errorf("populate track %q: %w", t.basename, err)
+ 			}
+ 
+ 			discNum := cmp.Or(tags.ParseInt(normtag.Get(t.trags, normtag.DiscNumber)), 1)
+-			discSubtitle := normtag.Get(t.trags, "DISCSUBTITLE")
++			discSubtitle := normtag.Get(t.albumTrags, "DISCSUBTITLE")
+ 
+ 			if _, exists := discTitles[discNum]; !exists && discSubtitle != "" {
+ 				discTitles[discNum] = discSubtitle
+@@ -456,40 +476,25 @@ func (s *Scanner) scanDir(st *State, absPath string) error {
+ 		if err := populateAlbumDiscTitles(tx, &album, discTitles); err != nil {
+ 			return fmt.Errorf("populate disc titles: %w", err)
+ 		}
++
++		if overridesChanged {
++			hash := overrides.hash
++			if incomplete {
++				hash = folderTagsIncomplete
++			}
++			if err := tx.Model(&album).UpdateColumn("folder_tags_hash", hash).Error; err != nil {
++				return fmt.Errorf("update folder tags hash: %w", err)
++			}
++		}
+ 		return nil
+ 	})
+ }
+ 
+ //nolint:gocyclo
+-func (s *Scanner) populateTrackAndArtists(tx *db.DB, st *State, first bool, album *db.Album, track *db.Track, timeSpec times.Timespec, trprops tags.Properties, trags tags.Tags, basename, absPath string) error {
+-	genreNames := tags.ReadValues(trags, tags.Genre, s.multiValueSettings[tags.Genre])
+-	genreIDs, err := populateGenres(tx, genreNames)
++func (s *Scanner) populateTrackAndArtists(tx *db.DB, st *State, first bool, album *db.Album, track *db.Track, timeSpec times.Timespec, trprops tags.Properties, trags, albumTrags tags.Tags, basename, absPath string) error {
++	genreIDs, inheritedGenreIDs, err := s.populateTagGenres(tx, trags)
+ 	if err != nil {
+-		return fmt.Errorf("populate genres: %w", err)
+-	}
+-
+-	var inheritedGenreIDs []int
+-	if len(s.genreTree) > 0 {
+-		direct := map[string]struct{}{}
+-		for _, name := range genreNames {
+-			direct[name] = struct{}{}
+-		}
+-		var inheritedNames []string
+-		for parent, descendants := range s.genreTree {
+-			if _, ok := direct[parent]; ok {
+-				continue
+-			}
+-			for _, desc := range descendants {
+-				if _, ok := direct[desc]; ok {
+-					inheritedNames = append(inheritedNames, parent)
+-					break
+-				}
+-			}
+-		}
+-		inheritedGenreIDs, err = populateGenres(tx, inheritedNames)
+-		if err != nil {
+-			return fmt.Errorf("populate inherited genres: %w", err)
+-		}
++		return err
+ 	}
+ 
+ 	modTime, createTime := timeSpec.ModTime(), timeSpec.ModTime()
+@@ -497,7 +502,7 @@ func (s *Scanner) populateTrackAndArtists(tx *db.DB, st *State, first bool, albu
+ 		createTime = timeSpec.BirthTime()
+ 	}
+ 
+-	albumArtistEntries := tags.ReadCredits(trags, tags.AlbumArtist, s.multiValueSettings[tags.AlbumArtist])
++	albumArtistEntries := tags.ReadCredits(albumTrags, tags.AlbumArtist, s.multiValueSettings[tags.AlbumArtist])
+ 	trackArtistEntries := tags.ReadCredits(trags, tags.Artist, s.multiValueSettings[tags.Artist])
+ 
+ 	contributorEntries := make([][]tags.Credited, 0, len(trackContributorRoles))
+@@ -534,15 +539,19 @@ func (s *Scanner) populateTrackAndArtists(tx *db.DB, st *State, first bool, albu
+ 			return fmt.Errorf("populate album credits: %w", err)
+ 		}
+ 
+-		if err := populateAlbum(tx, album, trags, modTime, createTime); err != nil {
++		if err := populateAlbum(tx, album, albumTrags, modTime, createTime); err != nil {
+ 			return fmt.Errorf("populate album: %w", err)
+ 		}
+ 
+-		if err := populateAlbumGenres(tx, album, genreIDs, inheritedGenreIDs); err != nil {
++		albumGenreIDs, albumInheritedGenreIDs, err := s.populateTagGenres(tx, albumTrags)
++		if err != nil {
++			return err
++		}
++		if err := populateAlbumGenres(tx, album, albumGenreIDs, albumInheritedGenreIDs); err != nil {
+ 			return fmt.Errorf("populate album genres: %w", err)
+ 		}
+ 
+-		if err := populateAlbumLabels(tx, album, normtag.Values(trags, normtag.Label)); err != nil {
++		if err := populateAlbumLabels(tx, album, normtag.Values(albumTrags, normtag.Label)); err != nil {
+ 			return fmt.Errorf("populate album labels: %w", err)
+ 		}
+ 	}
+@@ -611,6 +620,38 @@ func (s *Scanner) populateTrackAndArtists(tx *db.DB, st *State, first bool, albu
+ 	return nil
+ }
+ 
++func (s *Scanner) populateTagGenres(tx *db.DB, trags tags.Tags) (directIDs, inheritedIDs []int, err error) {
++	genreNames := tags.ReadValues(trags, tags.Genre, s.multiValueSettings[tags.Genre])
++	directIDs, err = populateGenres(tx, genreNames)
++	if err != nil {
++		return nil, nil, fmt.Errorf("populate genres: %w", err)
++	}
++
++	if len(s.genreTree) > 0 {
++		direct := map[string]struct{}{}
++		for _, name := range genreNames {
++			direct[name] = struct{}{}
++		}
++		var inheritedNames []string
++		for parent, descendants := range s.genreTree {
++			if _, ok := direct[parent]; ok {
++				continue
++			}
++			for _, desc := range descendants {
++				if _, ok := direct[desc]; ok {
++					inheritedNames = append(inheritedNames, parent)
++					break
++				}
++			}
++		}
++		inheritedIDs, err = populateGenres(tx, inheritedNames)
++		if err != nil {
++			return nil, nil, fmt.Errorf("populate inherited genres: %w", err)
++		}
++	}
++	return directIDs, inheritedIDs, nil
++}
++
+ func populateAlbumEmbeddedCover(tx *db.DB, scanEmbeddedCover bool, album *db.Album, track *db.Track, trprops tags.Properties) error {
+ 	var trackID int
+ 	if scanEmbeddedCover && trprops.HasCover {
+@@ -1152,6 +1193,8 @@ type State struct {
+ 	errs   []error
+ 	isFull bool
+ 
++	folderTags map[string]*folderTags // by absolute folder path, nil if there are none
++
+ 	seenTracks    map[int]struct{}
+ 	seenAlbums    map[int]struct{}
+ 	seenTracksNew int
+diff --git a/tags/foldertags/foldertags.go b/tags/foldertags/foldertags.go
+new file mode 100644
+index 0000000..92c239c
+--- /dev/null
++++ b/tags/foldertags/foldertags.go
+@@ -0,0 +1,166 @@
++// Package foldertags reads folder.tags files, which override the embedded tags of the audio files in a folder and everything beneath it
++// without touching them.
++//
++// The syntax is that of m-TAGS, a JSON array of tag sets. A set with an "@" locator applies to one track, a set without applies to the whole
++// folder. Unlike m-TAGS, tags which aren't mentioned keep their embedded value, and nothing carries over from one set to the next.
++package foldertags
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io/fs"
++	"maps"
++	"path"
++	"slices"
++	"strings"
++
++	"go.senan.xyz/gonic/tags"
++	"go.senan.xyz/wrtag/tags/normtag"
++)
++
++// Filename is the name of the file, matched exactly.
++const Filename = "folder.tags"
++
++const locatorKey = "@"
++
++var (
++	ErrDuplicateTag = errors.New("duplicate tag")
++	ErrNotTagSets   = errors.New("not a list of tag sets")
++	ErrBadLocator   = errors.New("locator is not a relative path inside the folder")
++)
++
++type File struct {
++	// Folder has the overrides for every track in and beneath the folder.
++	Folder tags.Tags
++	// Tracks has the overrides for single tracks, keyed by slash separated path relative to the folder.
++	Tracks map[string]tags.Tags
++}
++
++func Parse(data []byte) (*File, error) {
++	var sets []map[string]value
++	if err := json.Unmarshal(data, &sets); err != nil {
++		return nil, fmt.Errorf("decode: %w", err)
++	}
++	if sets == nil || slices.ContainsFunc(sets, func(set map[string]value) bool { return set == nil }) {
++		return nil, ErrNotTagSets // some null
++	}
++
++	file := &File{Folder: tags.Tags{}, Tracks: map[string]tags.Tags{}}
++	for i, set := range sets {
++		dest := file.Folder
++		if locator, ok := set[locatorKey]; ok {
++			delete(set, locatorKey)
++			trackPath, err := parseLocator(locator)
++			if err != nil {
++				return nil, fmt.Errorf("set %d: %w", i+1, err)
++			}
++			if file.Tracks[trackPath] == nil {
++				file.Tracks[trackPath] = tags.Tags{}
++			}
++			dest = file.Tracks[trackPath]
++		}
++
++		overrides := tags.Tags{}
++		for k, v := range set {
++			key := normtag.NormKey(strings.TrimSpace(k))
++			if _, ok := overrides[key]; ok {
++				return nil, fmt.Errorf("set %d: %w: %q", i+1, ErrDuplicateTag, key)
++			}
++			overrides[key] = v
++		}
++		maps.Copy(dest, overrides)
++	}
++	return file, nil
++}
++
++func parseLocator(v value) (string, error) {
++	if len(v) != 1 {
++		return "", ErrBadLocator
++	}
++	p := path.Clean(v[0])
++	if p == "." || !fs.ValidPath(p) {
++		return "", fmt.Errorf("%w: %q", ErrBadLocator, v[0])
++	}
++	return p, nil
++}
++
++// value is a string or a list of strings. blank strings are dropped, so an empty value always means that the tag should be cleared.
++type value []string
++
++func (v *value) UnmarshalJSON(data []byte) error {
++	var many []*string
++	if len(data) > 0 && data[0] == '[' {
++		if err := json.Unmarshal(data, &many); err != nil {
++			return err
++		}
++	} else {
++		var one *string
++		if err := json.Unmarshal(data, &one); err != nil {
++			return err
++		}
++		many = []*string{one}
++	}
++
++	*v = value{}
++	for _, s := range many {
++		if s == nil {
++			return errors.New("null is not a tag value")
++		}
++		if s := strings.TrimSpace(*s); s != "" {
++			*v = append(*v, s)
++		}
++	}
++	return nil
++}
++
++// Apply returns a copy of t with the overrides in place of the existing values. Empty overrides clear the tag.
++func Apply(t, overrides tags.Tags) tags.Tags {
++	t = maps.Clone(t)
++	if t == nil {
++		t = tags.Tags{}
++	}
++
++	// existing tags which would hide or contradict an override need to go too. eg a new ARTIST shouldn't keep the MusicBrainz ID of the old one
++	for _, spec := range overridable {
++		for i, source := range spec.Sources {
++			if _, ok := overrides[source.Key]; !ok {
++				continue
++			}
++			for _, prior := range spec.Sources[:i+1] {
++				for _, key := range []string{prior.Key, prior.KeyCredit, prior.KeyMusicBrainzID} {
++					if key != "" {
++						remove(t, key)
++					}
++				}
++			}
++		}
++	}
++
++	for key, values := range overrides {
++		remove(t, key)
++		if len(values) > 0 {
++			t[key] = values
++		}
++	}
++	return t
++}
++
++func remove(t tags.Tags, key string) {
++	normtag.Set(t, key) // removes alternative names of the key
++	delete(t, normtag.NormKey(key))
++}
++
++//nolint:gochecknoglobals
++var overridable = []*tags.Spec{
++	tags.Artist,
++	{Sources: tags.AlbumArtist.Sources[:2]}, // the rest is a fallback to the track artist, which is a tag of its own
++	tags.Genre,
++	tags.Remixer,
++	tags.Composer,
++	tags.Lyricist,
++	tags.Conductor,
++	tags.Producer,
++	tags.Arranger,
++	tags.Year,
++}
+diff --git a/tags/foldertags/foldertags_test.go b/tags/foldertags/foldertags_test.go
+new file mode 100644
+index 0000000..78d5fdc
+--- /dev/null
++++ b/tags/foldertags/foldertags_test.go
+@@ -0,0 +1,114 @@
++package foldertags_test
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"go.senan.xyz/gonic/tags"
++	"go.senan.xyz/gonic/tags/foldertags"
++)
++
++func TestParse(t *testing.T) {
++	t.Parallel()
++
++	file, err := foldertags.Parse([]byte(`[
++		{ "genre": ["Jazz", " Funk ", ""], "YEAR": "1971", "KEYWORDS": "Hammond, späte Nacht" },
++		{ "@": "./CD2/03 - Encore.flac", "GENRE": "Live", "COMMENT": [] },
++		{ "@": "CD2/04.flac", "TITLE": "" },
++		{ "LABEL": "Blue Note" }
++	]`))
++	require.NoError(t, err)
++
++	assert.Equal(t, tags.Tags{
++		"GENRE":    {"Jazz", "Funk"},
++		"DATE":     {"1971"},
++		"KEYWORDS": {"Hammond, späte Nacht"},
++		"LABEL":    {"Blue Note"},
++	}, file.Folder)
++	assert.Equal(t, map[string]tags.Tags{
++		"CD2/03 - Encore.flac": {"GENRE": {"Live"}, "COMMENT": {}},
++		"CD2/04.flac":          {"TITLE": {}}, // nothing carried over
++	}, file.Tracks)
++}
++
++func TestParseInvalid(t *testing.T) {
++	t.Parallel()
++
++	for name, in := range map[string]string{
++		"empty":             ``,
++		"truncated":         `[{"GENRE": "Ja`,
++		"trailing":          `[{"GENRE": "Jazz"}] nope`,
++		"not array":         `{"GENRE": "Jazz"}`,
++		"number":            `[{"DATE": 1971}]`,
++		"null file":         `null`,
++		"null set":          `[{"GENRE": "Jazz"}, null]`,
++		"null":              `[{"GENRE": null}]`,
++		"null in list":      `[{"GENRE": ["Jazz", null]}]`,
++		"same tag twice":    `[{"DATE": "1971", "year": "1972"}]`,
++		"locator absolute":  `[{"@": "/music/a.flac", "GENRE": "Jazz"}]`,
++		"locator escapes":   `[{"@": "a/../../b.flac", "GENRE": "Jazz"}]`,
++		"locator is folder": `[{"@": ".", "GENRE": "Jazz"}]`,
++		"locator empty":     `[{"@": "", "GENRE": "Jazz"}]`,
++		"locator list":      `[{"@": ["a.flac", "b.flac"], "GENRE": "Jazz"}]`,
++	} {
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			_, err := foldertags.Parse([]byte(in))
++			assert.Error(t, err)
++		})
++	}
++}
++
++func TestApply(t *testing.T) {
++	t.Parallel()
++
++	embedded := func() tags.Tags {
++		return tags.Tags{
++			"TITLE":                     {"title"},
++			"TCON":                      {"Pop"},
++			"GENRES":                    {"Pop", "Rock"},
++			"ARTIST":                    {"a"},
++			"ARTISTS":                   {"a"},
++			"ARTIST_CREDIT":             {"a credit"},
++			"MUSICBRAINZ_ARTISTID":      {"a id"},
++			"ALBUMARTIST":               {"aa"},
++			"MUSICBRAINZ_ALBUMARTISTID": {"aa id"},
++			"ORIGINALDATE":              {"1970"},
++			"DATE":                      {"2001"},
++		}
++	}
++
++	for name, tc := range map[string]struct {
++		overrides tags.Tags
++		removed   []string
++		set       tags.Tags
++	}{
++		"nothing":        {},
++		"genre":          {tags.Tags{"GENRE": {"Jazz", "Funk"}}, []string{"TCON", "GENRES"}, tags.Tags{"GENRE": {"Jazz", "Funk"}}},
++		"clear":          {tags.Tags{"GENRE": {}}, []string{"TCON", "GENRES"}, nil},
++		"genres":         {tags.Tags{"GENRES": {"Jazz"}}, nil, tags.Tags{"GENRES": {"Jazz"}}},
++		"artist":         {tags.Tags{"ARTIST": {"b"}}, []string{"ARTISTS", "ARTIST_CREDIT", "MUSICBRAINZ_ARTISTID"}, tags.Tags{"ARTIST": {"b"}}},
++		"artist with id": {tags.Tags{"ARTIST": {"b"}, "MUSICBRAINZ_ARTISTID": {"b id"}}, []string{"ARTISTS", "ARTIST_CREDIT"}, tags.Tags{"ARTIST": {"b"}, "MUSICBRAINZ_ARTISTID": {"b id"}}},
++		"album artist":   {tags.Tags{"ALBUMARTIST": {"bb"}}, []string{"MUSICBRAINZ_ALBUMARTISTID"}, tags.Tags{"ALBUMARTIST": {"bb"}}},
++		"date":           {tags.Tags{"DATE": {"1971"}}, []string{"ORIGINALDATE"}, tags.Tags{"DATE": {"1971"}}},
++		"unknown":        {tags.Tags{"KEYWORDS": {"Hammond"}}, nil, tags.Tags{"KEYWORDS": {"Hammond"}}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++
++			expected := embedded()
++			for _, k := range tc.removed {
++				delete(expected, k)
++			}
++			for k, v := range tc.set {
++				expected[k] = v
++			}
++
++			in := embedded()
++			assert.Equal(t, expected, foldertags.Apply(in, tc.overrides))
++			assert.Equal(t, embedded(), in, "input was changed")
++		})
++	}
++}

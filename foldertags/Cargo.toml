@@ -1,0 +1,28 @@
+[package]
+name = "foldertags"
+version = "0.1.0"
+edition = "2024"
+description = "Shows the tags of an album folder and edits its folder.tags"
+license = "GPL-3.0-only"
+repository = "https://github.com/robot3498712/folder.tags"
+
+[dependencies]
+lofty = "0.26"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts", "clipboard", "links", "x11", "wayland"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav", "symphonia-alac", "symphonia-aiff", "symphonia-mp2"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[[bin]]
+name = "foldertags"
+path = "src/bin/cli.rs"
+
+[[bin]]
+name = "foldertags-gui"
+path = "src/bin/gui/main.rs"

@@ -1,0 +1,53 @@
+name: build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  foldertags:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: foldertags
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libwayland-dev libxkbcommon-dev
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: foldertags-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            foldertags/target/release/foldertags
+            foldertags/target/release/foldertags-gui
+            foldertags/target/release/foldertags.exe
+            foldertags/target/release/foldertags-gui.exe
+
+  gonic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: folder.tags
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Patches apply, build and pass
+        run: |
+          git clone -q https://github.com/sentriz/gonic
+          cd gonic
+          git checkout -q 63b9ac1
+          git apply ../folder.tags/gonic/1-folder-tags.patch
+          git apply ../folder.tags/gonic/2-keywords.patch
+          CGO_ENABLED=0 go build ./cmd/gonic
+          go test ./tags/... ./db/... ./scanner/... ./server/ctrlsubsonic/...

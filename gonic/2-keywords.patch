@@ -1,0 +1,332 @@
+diff --git a/README.md b/README.md
+index 350ba04..504575e 100644
+--- a/README.md
++++ b/README.md
+@@ -96,6 +96,12 @@ in every mode, a field stored with several values (such as more than one "genre"
+ 
+ note: `,` is a special character in the environment variable parser. if you wish to use `,` for example for splitting genres, the `,` must be escaped with `\`. for example `"delim \,"`.
+ 
++## searching by keywords
++
++albums can be found by more than their title. put a comma separated list of words or phrases in a `KEYWORDS` tag, like `psychedelic, hammond, late night`. searches then match albums by keyword too, the same way they match titles. keywords aren't shown as genres, and like other album tags they're read from the first track.
++
++keywords in existing files are picked up when the file changes, or by a full scan.
++
+ ## screenshots
+ 
+ |                                                                                 |                                                                                 |                                                                                 |                                                                                 |                                                                                 |
+@@ -198,7 +204,7 @@ to correct or add tags without changing the audio files, create a file named `fo
+ - an entry without `@` applies to the whole folder, one with `@` to a single track. the path is relative to the folder
+ - values are a string or a list of strings. an empty list `[]` clears the tag, tags which aren't mentioned keep their embedded value
+ - entries for a track win over entries for a folder, and nearer folders win over those further up
+-- albums take their genres, year, etc. from the entries for folders only
++- albums take their genres, year, keywords, etc. from the entries for folders only
+ - changes are picked up by the next scan, and deleting the file brings the embedded tags back
+ 
+ files in the root of a music path are ignored. the syntax is based on [m-TAGS](https://github.com/sentriz/gonic/issues/324).
+diff --git a/db/db.go b/db/db.go
+index e4b58af..4c44783 100644
+--- a/db/db.go
++++ b/db/db.go
+@@ -526,6 +526,13 @@ type AlbumLabel struct {
+ 	Label   string `gorm:"not null; unique_index:idx_album_label; index:idx_album_labels_label" sql:"default: null"`
+ }
+ 
++// AlbumKeyword is something an album can be searched by, without being shown as a genre or similar
++type AlbumKeyword struct {
++	AlbumID     int    `gorm:"not null; unique_index:idx_album_keyword" sql:"default: null; type:int REFERENCES albums(id) ON DELETE CASCADE"`
++	Keyword     string `gorm:"not null; unique_index:idx_album_keyword" sql:"default: null"` // lower case
++	KeywordUDec string `sql:"default: null"`
++}
++
+ type AlbumGenre struct {
+ 	AlbumID   int  `gorm:"not null; unique_index:idx_album_id_genre_id" sql:"default: null; type:int REFERENCES albums(id) ON DELETE CASCADE"`
+ 	GenreID   int  `gorm:"not null; unique_index:idx_album_id_genre_id" sql:"default: null; type:int REFERENCES genres(id) ON DELETE CASCADE"`
+diff --git a/db/migrations.go b/db/migrations.go
+index cb9dbe9..9c2742a 100644
+--- a/db/migrations.go
++++ b/db/migrations.go
+@@ -110,6 +110,7 @@ func (db *DB) Migrate(ctx MigrationContext) error {
+ 		construct(ctx, "202610221200", migrateAddAudioProperties),
+ 		construct(ctx, "202612051200", migrateClearInvalidMusicBrainzIDs),
+ 		construct(ctx, "202612291200", migrateAlbumFolderTagsHash),
++		construct(ctx, "202612291300", migrateAddAlbumKeyword),
+ 	}
+ 
+ 	return gormigrate.
+@@ -1167,3 +1168,11 @@ func migrateClearInvalidMusicBrainzIDs(tx *gorm.DB, _ MigrationContext) error {
+ func migrateAlbumFolderTagsHash(tx *gorm.DB, _ MigrationContext) error {
+ 	return tx.AutoMigrate(Album{}).Error
+ }
++
++func migrateAddAlbumKeyword(tx *gorm.DB, _ MigrationContext) error {
++	if err := tx.AutoMigrate(AlbumKeyword{}).Error; err != nil {
++		return err
++	}
++	// folder.tags files may have keywords already, have the next scan apply them again
++	return tx.Exec(`UPDATE albums SET folder_tags_hash='outdated' WHERE folder_tags_hash<>''`).Error
++}
+diff --git a/scanner/foldertags_test.go b/scanner/foldertags_test.go
+index 39226a1..1c5f17b 100644
+--- a/scanner/foldertags_test.go
++++ b/scanner/foldertags_test.go
+@@ -368,3 +368,32 @@ func TestFolderTagsMultipleMusicDirs(t *testing.T) {
+ 		checkGenres(t, *album.Tracks[0], genre)
+ 	}
+ }
++
++func TestFolderTagsKeywords(t *testing.T) {
++	t.Parallel()
++	m := mockfs.New(t)
++	for _, path := range []string{"box/CD1/a.flac", "box/CD2/b.flac", "other/c.flac"} {
++		m.SetTrack(path, embeddedTags)
++	}
++	keywords := func() map[string][]string {
++		m.ScanAndClean()
++		var albums []*db.Album
++		require.NoError(t, m.DB().Find(&albums).Error)
++		out := map[string][]string{}
++		for _, album := range albums {
++			var words []string
++			require.NoError(t, m.DB().Model(db.AlbumKeyword{}).Where("album_id=?", album.ID).Order("keyword").Pluck("keyword", &words).Error)
++			if len(words) > 0 {
++				out[album.RightPath] = words
++			}
++		}
++		return out
++	}
++
++	path := writeFolderTags(t, m, "box", `[{"KEYWORDS":"Hammond, late night"},{"@":"CD1/a.flac","KEYWORDS":"solo"}]`)
++	assert.Equal(t, map[string][]string{"CD1": {"hammond", "late night"}, "CD2": {"hammond", "late night"}}, keywords())
++	writeFolderTags(t, m, "box/CD2", `[{"KEYWORDS":["live"]}]`)
++	assert.Equal(t, map[string][]string{"CD1": {"hammond", "late night"}, "CD2": {"live"}}, keywords())
++	require.NoError(t, os.Remove(path))
++	assert.Equal(t, map[string][]string{"CD2": {"live"}}, keywords())
++}
+diff --git a/scanner/scanner.go b/scanner/scanner.go
+index 4ac533c..7c3aa44 100644
+--- a/scanner/scanner.go
++++ b/scanner/scanner.go
+@@ -38,6 +38,9 @@ var (
+ // ignoreMarker excludes the directory where it is placed and all subdirectories from scanning
+ const ignoreMarker = ".gonicignore"
+ 
++// keywordsTag has comma separated words or phrases to find an album by. there's no common tag for it, so normtag doesn't know it
++const keywordsTag = "KEYWORDS"
++
+ type Scanner struct {
+ 	db                 *db.DB
+ 	musicDirs          []string
+@@ -696,6 +699,35 @@ func populateAlbum(tx *db.DB, album *db.Album, trags map[string][]string, modTim
+ 	if err := tx.Save(album).Error; err != nil {
+ 		return fmt.Errorf("saving album: %w", err)
+ 	}
++	if err := populateAlbumKeywords(tx, album, normtag.Values(trags, keywordsTag)); err != nil {
++		return fmt.Errorf("populate album keywords: %w", err)
++	}
++	return nil
++}
++
++func populateAlbumKeywords(tx *db.DB, album *db.Album, values []string) error {
++	if err := tx.Where("album_id=?", album.ID).Delete(db.AlbumKeyword{}).Error; err != nil {
++		return fmt.Errorf("delete old album keywords: %w", err)
++	}
++
++	seen := map[string]struct{}{}
++	var rows [][]any
++	for _, v := range values {
++		for keyword := range strings.SplitSeq(v, ",") {
++			keyword = strings.ToLower(strings.Join(strings.Fields(keyword), " "))
++			if keyword == "" {
++				continue
++			}
++			if _, ok := seen[keyword]; ok {
++				continue
++			}
++			seen[keyword] = struct{}{}
++			rows = append(rows, []any{keyword, decoded(keyword)})
++		}
++	}
++	if err := tx.InsertBulkLeftManyRows("album_keywords", []string{"album_id", "keyword", "keyword_u_dec"}, album.ID, rows); err != nil {
++		return fmt.Errorf("insert bulk album keywords: %w", err)
++	}
+ 	return nil
+ }
+ 
+@@ -1052,6 +1084,9 @@ func (s *Scanner) cleanAlbumMetadata() error {
+ 	if err := s.db.Where("album_id IN (?)", emptyAlbumIDs).Delete(db.AlbumLabel{}).Error; err != nil {
+ 		return err
+ 	}
++	if err := s.db.Where("album_id IN (?)", emptyAlbumIDs).Delete(db.AlbumKeyword{}).Error; err != nil {
++		return err
++	}
+ 
+ 	q := s.db.
+ 		Model(&db.Album{}).
+diff --git a/scanner/scanner_test.go b/scanner/scanner_test.go
+index c371047..a4a38b3 100644
+--- a/scanner/scanner_test.go
++++ b/scanner/scanner_test.go
+@@ -1314,3 +1314,46 @@ func TestCreatedAtMatchesFileTime(t *testing.T) {
+ 		require.True(t, album.CreatedAt.Before(beforeScan), "album.CreatedAt %v should predate scan start %v (it should be the file's birth/mod time, not the scan time)", album.CreatedAt, beforeScan)
+ 	})
+ }
++
++func TestAlbumKeywords(t *testing.T) {
++	t.Parallel()
++	m := mockfs.New(t)
++
++	keywords := func() []string {
++		m.ScanAndClean()
++		var rows []*db.AlbumKeyword
++		require.NoError(t, m.DB().Order("keyword").Find(&rows).Error)
++		var out []string
++		for _, r := range rows {
++			out = append(out, r.Keyword+"|"+r.KeywordUDec)
++		}
++		return out
++	}
++	set := func(track string, values ...string) {
++		m.SetTrack("artist/album/"+track, func(info *mockfs.TagInfo) {
++			normtag.Set(info.Tags, normtag.Album, "album")
++			normtag.Set(info.Tags, "KEYWORDS", values...)
++		})
++	}
++
++	set("track-0.flac")
++	assert.Empty(t, keywords())
++
++	// phrases are kept, several values work too, duplicates don't matter
++	set("track-0.flac", "Hammond,  late   night ,, hammond", "Späte Nacht")
++	set("track-1.flac", "not from the first track")
++	assert.Equal(t, []string{"hammond|", "late night|", "späte nacht|spate nacht"}, keywords())
++
++	set("track-0.flac", "soul")
++	assert.Equal(t, []string{"soul|"}, keywords())
++
++	set("track-0.flac")
++	assert.Empty(t, keywords())
++
++	// gone with the tracks, even if the folder stays
++	set("track-0.flac", "soul")
++	assert.Len(t, keywords(), 1)
++	m.RemoveAll("artist/album/track-0.flac")
++	m.RemoveAll("artist/album/track-1.flac")
++	assert.Empty(t, keywords())
++}
+diff --git a/server/ctrlsubsonic/handlers_by_folder.go b/server/ctrlsubsonic/handlers_by_folder.go
+index 0323fae..6f78c4f 100644
+--- a/server/ctrlsubsonic/handlers_by_folder.go
++++ b/server/ctrlsubsonic/handlers_by_folder.go
+@@ -241,7 +241,7 @@ func (c *Controller) ServeSearchTwo(r *http.Request) *spec.Response {
+ 		q = q.Where(`tag_brainz_id = ?`, query)
+ 	case isAll:
+ 	default:
+-		q = q.Where(`right_path LIKE ? OR right_path_u_dec LIKE ?`, fuzzy, fuzzy)
++		q = q.Where(`right_path LIKE ? OR right_path_u_dec LIKE ? OR `+albumKeywordCond, fuzzy, fuzzy, fuzzy, fuzzy)
+ 	}
+ 	q = q.
+ 		Offset(params.GetOrInt("albumOffset", 0)).
+diff --git a/server/ctrlsubsonic/handlers_by_tags.go b/server/ctrlsubsonic/handlers_by_tags.go
+index 7c20fe6..3de1ee3 100644
+--- a/server/ctrlsubsonic/handlers_by_tags.go
++++ b/server/ctrlsubsonic/handlers_by_tags.go
+@@ -260,7 +260,7 @@ func (c *Controller) ServeSearchThree(r *http.Request) *spec.Response {
+ 		q = q.Where(`albums.tag_brainz_id = ?`, query)
+ 	case isAll:
+ 	default:
+-		q = q.Where(`albums.tag_title LIKE ? OR albums.tag_title_u_dec LIKE ?`, fuzzy, fuzzy)
++		q = q.Where(`albums.tag_title LIKE ? OR albums.tag_title_u_dec LIKE ? OR `+albumKeywordCond, fuzzy, fuzzy, fuzzy, fuzzy)
+ 	}
+ 	q = q.
+ 		Offset(params.GetOrInt("albumOffset", 0)).
+diff --git a/server/ctrlsubsonic/handlers_common.go b/server/ctrlsubsonic/handlers_common.go
+index c4cc013..8847f6d 100644
+--- a/server/ctrlsubsonic/handlers_common.go
++++ b/server/ctrlsubsonic/handlers_common.go
+@@ -851,6 +851,9 @@ func getMusicFolder(musicPaths []MusicPath, p params.Params) string {
+ // A trailing "*" is treated as a prefix wildcard (clients such as iSub append
+ // it to signal "starts with"): "Abigail*" → "abigail%". Without a trailing
+ // "*", a substring pattern is returned: "foo bar" → "%foo%bar%".
++// albumKeywordCond matches albums which have a keyword like the two (equal) arguments
++const albumKeywordCond = `albums.id IN (SELECT album_id FROM album_keywords WHERE keyword LIKE ? OR keyword_u_dec LIKE ?)`
++
+ func buildFuzzy(query string) string {
+ 	prefix := strings.HasSuffix(query, "*")
+ 	if prefix {
+diff --git a/server/ctrlsubsonic/search_keywords_test.go b/server/ctrlsubsonic/search_keywords_test.go
+new file mode 100644
+index 0000000..c3aec04
+--- /dev/null
++++ b/server/ctrlsubsonic/search_keywords_test.go
+@@ -0,0 +1,70 @@
++package ctrlsubsonic
++
++import (
++	"encoding/json"
++	"net/url"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"go.senan.xyz/gonic/db"
++)
++
++func TestSearchKeywords(t *testing.T) {
++	t.Parallel()
++	f := newFixture(t)
++
++	for _, k := range []*db.AlbumKeyword{
++		{AlbumID: f.albumAA.ID, Keyword: "hammond"},
++		{AlbumID: f.albumAA.ID, Keyword: "late night"},
++		{AlbumID: f.albumAA.ID, Keyword: "späte nacht", KeywordUDec: "spate nacht"},
++		{AlbumID: f.albumCross.ID, Keyword: "hammond organ"},
++	} {
++		require.NoError(t, f.dbc.Create(k).Error)
++	}
++
++	type result struct {
++		Artist []any
++		Album  []struct{ ID string }
++		Song   []any
++	}
++	search := func(h handlerSubsonic, q url.Values) []string {
++		t.Helper()
++		var body struct {
++			Response struct {
++				Two   result `json:"searchResult2"`
++				Three result `json:"searchResult3"`
++			} `json:"subsonic-response"`
++		}
++		require.NoError(t, json.Unmarshal([]byte(f.query(t, h, f.admin, q)), &body))
++		ids := []string{}
++		for _, r := range []result{body.Response.Two, body.Response.Three} {
++			assert.Empty(t, r.Artist)
++			assert.Empty(t, r.Song)
++			for _, a := range r.Album {
++				ids = append(ids, a.ID)
++			}
++		}
++		return ids
++	}
++
++	aa, cross := f.albumAA.SID().String(), f.albumCross.SID().String()
++	for _, h := range []handlerSubsonic{f.contr.ServeSearchTwo, f.contr.ServeSearchThree} {
++		for query, want := range map[string][]string{
++			"hammond":       {aa, cross}, // each once, though one has several keywords
++			"HAMM":          {aa, cross},
++			"hammond organ": {cross},
++			"late night":    {aa},
++			"spate":         {aa},
++			"Späte":         {aa},
++			"nig*":          {}, // prefix of the whole keyword, as for titles
++			"lat*":          {aa},
++			"night hammond": {}, // two keywords aren't one
++		} {
++			assert.ElementsMatch(t, want, search(h, url.Values{"query": {query}}), query)
++		}
++		assert.Equal(t, []string{cross}, search(h, url.Values{"query": {"hammond"}, "musicFolderId": {"1"}}))
++		assert.Empty(t, search(h, url.Values{"query": {"hammond"}, "albumCount": {"0"}}))
++	}
++}

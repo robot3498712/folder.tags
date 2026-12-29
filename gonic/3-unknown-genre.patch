@@ -1,0 +1,37 @@
+diff --git a/db/migrations.go b/db/migrations.go
+index 572082b..d3b3abf 100644
+--- a/db/migrations.go
++++ b/db/migrations.go
+@@ -94,7 +94,7 @@ func (db *DB) Migrate(ctx MigrationContext) error {
+ 		construct(ctx, "202605221200", migrateAddAlbumLabel),
+ 		construct(ctx, "202605222200", migrateAddTrackPlays),
+ 		construct(ctx, "202605231200", migrateAddTranscodeFormatPreference),
+-		construct(ctx, "202605251200", migrateDeleteUnknownGenre),
++		//construct(ctx, "202605251200", migrateDeleteUnknownGenre),
+ 		construct(ctx, "202605261200", migrateDeleteLastfmPlaceholderArtistImage),
+ 		construct(ctx, "202606041200", migrateArtistMusicBrainzID),
+ 		construct(ctx, "202606051200", migrateDropAverageRating),
+@@ -1019,9 +1019,9 @@ func migrateAddTranscodeFormatPreference(tx *gorm.DB, _ MigrationContext) error
+ 	return tx.AutoMigrate(TranscodeFormatPreference{}).Error
+ }
+ 
+-func migrateDeleteUnknownGenre(tx *gorm.DB, _ MigrationContext) error {
++/*func migrateDeleteUnknownGenre(tx *gorm.DB, _ MigrationContext) error {
+ 	return tx.Exec(`DELETE FROM genres WHERE name='Unknown Genre'`).Error
+-}
++}*/
+ 
+ func migrateDeleteLastfmPlaceholderArtistImage(tx *gorm.DB, _ MigrationContext) error {
+ 	return tx.Exec(`UPDATE artist_infos SET image_url='' WHERE image_url='https://lastfm.freetls.fastly.net/i/u/ar0/2a96cbd8b46e442fc41c2b86b821562f.jpg'`).Error
+diff --git a/tags/tags.go b/tags/tags.go
+index 473d15e..ae3c857 100644
+--- a/tags/tags.go
++++ b/tags/tags.go
+@@ -56,6 +56,7 @@ var (
+ 			{Multi: true, Key: normtag.Genres},
+ 			{Key: normtag.Genre},
+ 		},
++		Fallback: "Unknown Genre",
+ 	}
+ 	ISRC = &Spec{
+ 		Sources: []Source{
